@@ -12,3 +12,4 @@ R/*.RData
 R/*.RDataTmp1
 .positai
 figures/
+output/
