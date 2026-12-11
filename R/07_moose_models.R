@@ -264,7 +264,35 @@ make_coef_summary <- function(model_list, coef, term) { #coef is the fixed effec
   
 }
 
-
+## Calculating the posterior probability that the parameter is > 0
+coef_over_zero <- function(model_list, parameter) {
+  
+  results <- map_dfr(
+    
+    names(model_list),
+    
+    function(mod_name) {
+      
+      post_samples <- as_draws_df(
+        model_list[[mod_name]]
+      )
+      
+      prob_gt_zero <-
+        mean(post_samples[[parameter]] > 0) * 100
+      
+      tibble::tibble(
+        season = mod_name,
+        parameter = parameter,
+        prob_gt_zero = prob_gt_zero
+      )
+      
+    }
+    
+  )
+  
+  return(results)
+  
+}
 
 # --------------------------------
 # Model 1: Burn binary 
@@ -629,7 +657,13 @@ length(which(sfburned_post_samples$b_burned1 > 0))/ length(sfburned_post_samples
 length(which(snowburned_post_samples$b_burned1 > 0))/ length(snowburned_post_samples$b_burned1) * 100
 ## 100%
 
+## What is the posterior probability that the the burned parameter is > 0 in both models??
+coef_over_zero(burned_models, "b_burned1")
 
+## season    parameter prob_gt_zero
+##  <chr>     <chr>            <dbl>
+##  1 Snow_Free b_burned1         99.5
+##  2 Snow      b_burned1        100
 
 #### Model 2: proportion burned ####
 
@@ -638,28 +672,19 @@ length(which(snowburned_post_samples$b_burned1 > 0))/ length(snowburned_post_sam
 ## keep same priors, should work for other models
 ### Fit snow-free and snow burned models, then combine in a list (this way they can be re-run separately and summarized together)
 
-Snow_Free <-  brm(bf(Moose ~ z.prop_burned + (1|study_area/site) + offset(z.active_days), # formula for count process
-                     zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
-                  data = sf_data,
-                  family = zero_inflated_negbinomial(),
-                  prior = prior_burned,
-                  iter = 4000,
-                  warmup = 2000,
-                  control = list(adapt_delta = 0.97),
-                  seed = 1234
-) ## ran with no divergences!
+
+Snow_Free <-  run_moose_model(formula = bf(Moose ~ z.prop_burned + (1|study_area/site) + offset(z.active_days), # formula for count process
+                                           zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                              df = sf_data,
+                              adapt_delta = 0.97
+)## ran with no divergences!
 
 
-Snow <-  brm(bf(Moose ~ z.prop_burned + (1|study_area/site) + offset(z.active_days), # formula for count process
-                zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
-             data = snow_data,
-             family = zero_inflated_negbinomial(),
-             prior = prior_burned,
-             iter = 4000,
-             warmup = 2000,
-             control = list(adapt_delta = 0.97),
-             seed = 1234
-) ## also ran smoothly :)
+Snow <-  run_moose_model(formula = bf(Moose ~ z.prop_burned + (1|study_area/site) + offset(z.active_days), # formula for count process
+                                      zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                         df = snow_data,
+                         adapt_delta = 0.97
+)## also ran smoothly :)
 
 ## Combine in list and name models
 prop_models <- list(Snow_Free, Snow)
@@ -668,202 +693,34 @@ names(prop_models) <- c("Snow_Free", "Snow")
 
 names(prop_models)
 
+summary(prop_models[[1]])
+summary(prop_models[[2]])
 
 ### Generate and save model diagnostic and predictive check plots
-for(mod_name in names(prop_models)) {
-  
-  mod <- prop_models[[mod_name]]
-  
-  ## MCMC diagnostics
-  p1 <- mcmc_plot(mod, type = "trace") ## trace plot
-  p2 <- mcmc_plot(mod, type = "hist") ## posterior distribution of parameters
-  p3 <- mcmc_plot(mod, type = "rhat") ## Rhat
-  p4 <- mcmc_plot(mod, type = "neff") ## Effective sample size
-  
-  mcmc_panel <- (p1 / p2) | (p3 / p4)
-  
-  ggsave(
-    filename = paste0(
-      "figures/Moose_models/",
-      mod_name,
-      "_propburned_mcmc.png"
-    ),
-    plot = mcmc_panel,
-    width = 12,
-    height = 10,
-    dpi = 300
-  )
-  
-  message("Saved: ", normalizePath(paste0(
-    "figures/Moose_models/",
-    mod_name,
-    "_propburned_mcmc.png"
-  )))
-  
-  ## Posterior predictive checks
-  p5 <- pp_check(mod, type = "dens_overlay") + theme_classic(base_size = 14)## Density overlay of predicted and observed detections
-  p6 <- pp_check(mod, type = "error_scatter_avg") + theme_classic(base_size = 14) ## Residuals plot
-  
-  pp_panel <- p5 | p6
-  
-  ggsave(
-    filename = paste0(
-      "figures/Moose_models/",
-      mod_name,
-      "_propburned_ppcheck.png"
-    ),
-    plot = pp_panel,
-    width = 12,
-    height = 10,
-    dpi = 300
-  )
-  
-  message("Saved: ", normalizePath(paste0(
-    "figures/Moose_models/",
-    mod_name,
-    "_propburned_ppcheck.png"
-  )))
-  
-}
-
-
-
-### Save a summary of model diagnostics
-diag_summary <- map_dfr(
-  
-  names(prop_models),
-  
-  function(mod_name) {
-    
-    mod <- prop_models[[mod_name]]
-    
-    r2 <- bayes_R2(mod) ## calculate variance explained as Bayes R-squared
-    
-    draws <- posterior::summarise_draws(mod)
-    
-    tibble(
-      Model = mod_name,
-      Bayes_R2 = mean(r2[,1]),
-      R2_lower = quantile(r2[,1], 0.025),
-      R2_upper = quantile(r2[,1], 0.975),
-      Max_Rhat = max(draws$rhat, na.rm = TRUE), ## summarize Max Rhat (chain-mixing) from draws
-      Min_ESS = min(draws$ess_bulk, na.rm = TRUE) ## summarize minimum effective sample size
-    )
-    
-  }
-  
-)
-
-diag_summary
-
-## Save diagnostic table
-write.csv(diag_summary,
-          "output/model_summaries/Moose_models/propburned_model_diagnostic_summary.csv",
-          row.names = FALSE)
+save_diagnostic_plots(prop_models, "propburned")
 
 
 ### Save a summary of estimates based on posterior draws
-
-glimpse(as.data.frame(prop_models[[1]]))
-
-# list parameters for which to extract posteriors
-base_labels <- c(
-  "b_Intercept",
-  "b_zi_Intercept",
-  "b_z.prop_burned",
-  "sd_study_area__Intercept",
-  "sd_study_area:site__Intercept",
-  "sd_study_area_zi__Intercept",
-  "sd_study_area:site_zi__Intercept"
-)
-
-## Create dataframe of combined summary estimates for parameters in base_labels
-effect_df <- purrr::imap_dfr(
-  prop_models,
-  ~ as_draws_df(.x) |> # extract posterior draws and pivot into long form
-    select(any_of(base_labels)) |>
-    pivot_longer(
-      everything(),
-      names_to = "Variable",
-      values_to = "Estimate"
-    ) |>
-    group_by(Variable) |>
-    summarise(  ## summarise posterior draws
-      median  = median(Estimate),
-      lower95 = quantile(Estimate, 0.025),
-      upper95 = quantile(Estimate, 0.975),
-      lower50 = quantile(Estimate, 0.25),
-      upper50 = quantile(Estimate, 0.75),
-      .groups = "drop"
-    ) |>
-    mutate(Season = .y)
-)
-
-
-effect_df
-
-write_csv(
-  effect_df,
-  "output/model_summaries/Moose_models/prop_model_parameter_estimates.csv"
-)
+save_posterior_summary(parameters = c("b_Intercept",
+                                      "b_zi_Intercept",
+                                      "b_z.prop_burned",
+                                      "sd_study_area__Intercept",
+                                      "sd_study_area:site__Intercept",
+                                      "sd_study_area_zi__Intercept",
+                                      "sd_study_area:site_zi__Intercept"),
+                       model_list = prop_models,
+                       model_type = "propburned")
 
 ### Coefficient comparisons using violin plots
+prop_coef <- make_coef_summary(prop_models, coef = "b_z.prop_burned", term = "z.prop_burned")
 
+prop_coef$coef_draws
 
-## extract posterior draws for intercept and burned parameters
-prop_coef_draws <- map_dfr(
-  
-  names(prop_models),
-  
-  function(mod_name) {
-    
-    prop_models[[mod_name]] |>
-      
-      spread_draws(b_Intercept, b_z.prop_burned) |>
-      
-      pivot_longer(
-        cols = starts_with("b_"),
-        names_to = "term",
-        values_to = "estimate"
-      ) |>
-      
-      mutate(
-        season = mod_name,
-        term = recode(
-          term,
-          b_Intercept = "Intercept",
-          b_z.prop_burned = "z.prop_burned"
-        )
-      )
-    
-  }
-  
-)
-
-head(prop_coef_draws)
-
-## Calculate mean and quantiles
-
-prop_coef_summary <- prop_coef_draws |>
-  filter(term == "z.prop_burned") |>
-  group_by(season) |>
-  summarise(
-    mean = mean(estimate),
-    
-    l95 = quantile(estimate, 0.025),
-    u95 = quantile(estimate, 0.975),
-    
-    l50 = quantile(estimate, 0.25),
-    u50 = quantile(estimate, 0.75),
-    
-    .groups = "drop"
-  )
-
-prop_coef_summary
+prop_coef$coef_summary
 
 ### Violin plot comparing seasonal effect of burned areas
 prop_coef_violin <- ggplot(
-  prop_coef_draws |> filter(term == "z.prop_burned"),
+  prop_coef$coef_draws,
   aes(
     x = season,
     y = estimate,
@@ -880,7 +737,7 @@ prop_coef_violin <- ggplot(
   
   ## 95% credible interval
   geom_linerange(
-    data = prop_coef_summary,
+    data = prop_coef$coef_summary,
     inherit.aes = FALSE,
     aes(
       x = season,
@@ -893,7 +750,7 @@ prop_coef_violin <- ggplot(
   
   ## 50% credible interval (thicker)
   geom_linerange(
-    data = prop_coef_summary,
+    data = prop_coef$coef_summary,
     inherit.aes = FALSE,
     aes(
       x = season,
@@ -906,7 +763,7 @@ prop_coef_violin <- ggplot(
   
   ## Mean estimate
   geom_point(
-    data = prop_coef_summary,
+    data = prop_coef$coef_summary,
     aes(y = mean,
         colour = season),
     size = 4
@@ -947,16 +804,25 @@ prop_coef_violin <- ggplot(
 prop_coef_violin
 
 ggsave(
-  "figures/Moose_models/Burned_Seasonal_posterior_estimates.png",
-  burned_coef_violin,
+  "figures/Moose_models/Propburned_Seasonal_posterior_estimates.png",
+  prop_coef_violin,
   width = 8,
   height = 5,
   dpi = 300
 )
 
-##########
 
-### Plot conditional effects, both with and without accounting for variation in random effects
+## What is the posterior probability that the the burned parameter is > 0 in both models??
+coef_over_zero(prop_models, "b_z.prop_burned")
+
+##  season    parameter       prob_gt_zero
+##  <chr>     <chr>                  <dbl>
+##1 Snow_Free b_z.prop_burned         99.9
+##2 Snow      b_z.prop_burned         99.7
+
+###############
+
+### Plot conditional effects with group variation
 
 prop_models[[1]]$data
 
@@ -1136,30 +1002,19 @@ ggsave(
 ##### Model 3: Prop_burned * burn_age
 ### Fit snow-free and snow models together
 
-### Fit snow-free and snow burned models, then combine in a list (this way they can be re-run separately and summarized together)
 
-Snow_Free <-  brm(bf(Moose ~ z.prop_burned*z.burn_age + (1|study_area/site) + offset(z.active_days), # formula for count process
-                     zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
-                  data = sf_data,
-                  family = zero_inflated_negbinomial(),
-                  prior = prior_burned,
-                  iter = 4000,
-                  warmup = 2000,
-                  control = list(adapt_delta = 0.99),
-                  seed = 1234
-) ## no divergences!!
+Snow_Free <- run_moose_model(formula = bf(Moose ~ z.prop_burned*z.burn_age + (1|study_area/site) + offset(z.active_days), # formula for count process
+                                          zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                             df = sf_data,
+                             adapt_delta = 0.99
+                             ) ## no divergences!!
 
 
-Snow <-  brm(bf(Moose ~ z.prop_burned*z.burn_age + (1|study_area/site) + offset(z.active_days), # formula for count process
-                zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
-             data = snow_data,
-             family = zero_inflated_negbinomial(),
-             prior = prior_burned,
-             iter = 4000,
-             warmup = 2000,
-             control = list(adapt_delta = 0.99),
-             seed = 1234
-) ## also all clear :D
+Snow <- run_moose_model(formula = bf(Moose ~ z.prop_burned*z.burn_age + (1|study_area/site) + offset(z.active_days), # formula for count process
+                                     zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                        df = snow_data,
+                        adapt_delta = 0.99
+                        ) ## also all clear :D
 
 ## Combine in list and name models
 prop_age_models <- list(Snow_Free, Snow)
@@ -1173,28 +1028,20 @@ conditional_effects(prop_age_models[[1]], effects = "z.burn_age", re_formula = N
 ##### Model 4: Prop_burned * burn_severity
 ### Fit snow-free and snow models together
 
-Snow_Free <-  brm(bf(Moose ~ z.prop_burned*z.mean_severity + (1|study_area/site) + offset(z.active_days), # formula for count process
-                     zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
-                  data = sf_data,
-                  family = zero_inflated_negbinomial(),
-                  prior = prior_burned,
-                  iter = 4000,
-                  warmup = 2000,
-                  control = list(adapt_delta = 0.99),
-                  seed = 1234
+Snow_Free <-  run_moose_model(bf(Moose ~ z.prop_burned*z.mean_severity + (1|study_area/site) + offset(z.active_days), # formula for count process
+                                 zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                              df = sf_data,
+                              adapt_delta = 0.99
 )
 
 
-Snow <-  brm(bf(Moose ~ z.prop_burned*z.mean_severity + (1|study_area/site) + offset(z.active_days), # formula for count process
-                zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
-             data = snow_data,
-             family = zero_inflated_negbinomial(),
-             prior = prior_burned,
-             iter = 4000,
-             warmup = 2000,
-             control = list(adapt_delta = 0.99),
-             seed = 1234
+
+Snow <- run_moose_model(bf(Moose ~ z.prop_burned*z.mean_severity + (1|study_area/site) + offset(z.active_days), # formula for count process
+                           zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                        df = sf_data,
+                        adapt_delta = 0.99
 )
+
 
 ## Combine in list and name models
 prop_sev_models <- list(Snow_Free, Snow)
@@ -1204,27 +1051,19 @@ names(prop_sev_models) <- c("Snow_Free", "Snow")
 summary(prop_sev_models[[1]])
 
 #### Model 4: quadratic term for burn_age ####
-Snow_Free <-  brm(bf(Moose ~ z.burn_age + I(z.burn_age^2) + (1|study_area/site) + offset(z.active_days), # formula for count process
-                     zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
-                  data = sf_data,
-                  family = zero_inflated_negbinomial(),
-                  prior = prior_burned,
-                  iter = 4000,
-                  warmup = 2000,
-                  control = list(adapt_delta = 0.999),
-                  seed = 1234
+
+
+Snow_Free <-  run_moose_model(bf(Moose ~ z.burn_age + I(z.burn_age^2) + (1|study_area/site) + offset(z.active_days), # formula for count process
+                                 zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                              df = sf_data,
+                              adapt_delta = 0.999
 ) # 1 divergent transition - resolved with delta 0.999
 
 
-Snow <-  brm(bf(Moose ~ z.burn_age + I(z.burn_age^2) + (1|study_area/site) + offset(z.active_days), # formula for count process
-                zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
-             data = snow_data,
-             family = zero_inflated_negbinomial(),
-             prior = prior_burned,
-             iter = 4000,
-             warmup = 2000,
-             control = list(adapt_delta = 0.99),
-             seed = 1234
+Snow <- run_moose_model(bf(Moose ~ z.burn_age + I(z.burn_age^2) + (1|study_area/site) + offset(z.active_days), # formula for count process
+                           zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                        df = snow_data,
+                        adapt_delta = 0.99
 ) # no divergent transitions
 
 ## Combine in list and name models
