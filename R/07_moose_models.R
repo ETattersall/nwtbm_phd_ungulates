@@ -665,7 +665,9 @@ coef_over_zero(burned_models, "b_burned1")
 ##  1 Snow_Free b_burned1         99.5
 ##  2 Snow      b_burned1        100
 
-#### Model 2: proportion burned ####
+# --------------------------------
+# Model 2: proportion burned
+# --------------------------------
 
 ## Univariate fixed effect of proportion burned, with nested random intercept in count and zero process
 
@@ -999,7 +1001,9 @@ ggsave(
 
 
 
-##### Model 3: Prop_burned * burn_age
+# ------------------------------------
+# Model 3: Prop_burned * burn_age
+# ------------------------------------
 ### Fit snow-free and snow models together
 
 
@@ -1025,7 +1029,9 @@ summary(prop_age_models[[1]])
 
 conditional_effects(prop_age_models[[1]], effects = "z.burn_age", re_formula = NULL) ## lots of uncertainty, but suggests that moose detections are highest with more prop_burned and in oldest burns
 
-##### Model 4: Prop_burned * burn_severity
+# --------------------------------------
+# Model 4: Prop_burned * burn_severity
+# --------------------------------------
 ### Fit snow-free and snow models together
 
 Snow_Free <-  run_moose_model(bf(Moose ~ z.prop_burned*z.mean_severity + (1|study_area/site) + offset(z.active_days), # formula for count process
@@ -1050,7 +1056,9 @@ names(prop_sev_models) <- c("Snow_Free", "Snow")
 
 summary(prop_sev_models[[1]])
 
-#### Model 4: quadratic term for burn_age ####
+#-------------------------------------
+# Model 5: quadratic term for burn_age
+# ------------------------------------
 
 
 Snow_Free <-  run_moose_model(bf(Moose ~ z.burn_age + I(z.burn_age^2) + (1|study_area/site) + offset(z.active_days), # formula for count process
@@ -1078,11 +1086,63 @@ summary(quad_age_models[[2]])
 bayes_R2(quad_age_models[[2]])
 
 
-##### Model 5: Prop_burned * burn_severity * burn_age
+# -------------------------------------------------
+# Model 6: Prop_burned * burn_severity * burn_age
+# -------------------------------------------------
 ### Fit snow-free and snow models together
 
 
+Snow_Free <-  run_moose_model(bf(Moose ~ z.prop_burned*z.burn_age*z.mean_severity + (1|study_area/site) + offset(z.active_days), # formula for count process
+                                 zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                              df = sf_data,
+                              adapt_delta = 0.99
+) # no divergent transitions
 
 
+Snow <- run_moose_model(bf(Moose ~ z.prop_burned*z.burn_age*z.mean_severity + (1|study_area/site) + offset(z.active_days), # formula for count process
+                           zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                        df = snow_data,
+                        adapt_delta = 0.999
+) # no divergent transitions
+
+
+## Combine in list and name models
+tri_interact_models <- list(Snow_Free, Snow)
+
+names(tri_interact_models) <- c("Snow_Free", "Snow")
+
+
+summary(tri_interact_models[[1]])
+
+conditional_effects(tri_interact_models[[1]], effects = "z.prop_burned:z.mean_severity")
+
+# -------------------------------------------------
+# Model 7: Burn_severity
+# -------------------------------------------------
+### Fit snow-free and snow models together
+
+
+Snow_Free <-  run_moose_model(bf(Moose ~ z.mean_severity + (1|study_area/site) + offset(z.active_days), # formula for count process
+                                 zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                              df = sf_data,
+                              adapt_delta = 0.99
+) ## ran smoothly
+
+
+Snow <- run_moose_model(bf(Moose ~ z.mean_severity + (1|study_area/site) + offset(z.active_days), # formula for count process
+                           zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                        df = snow_data,
+                        adapt_delta = 0.99
+) ## ran smoothly
+
+
+## Combine in list and name models
+burn_sev_models <- list(Snow_Free, Snow)
+
+names(burn_sev_models) <- c("Snow_Free", "Snow")
+
+summary(burn_sev_models[[2]])
+
+coef_over_zero(burn_sev_models, "z.mean_severity") # returned NaN...not sure why
 
 
