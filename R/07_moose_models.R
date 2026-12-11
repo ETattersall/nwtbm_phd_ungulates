@@ -58,6 +58,212 @@ hist(all_data$burned)
 snow_data <- all_data |> filter(season == "snow")
 sf_data <- all_data |> filter(season == "snow-free")
 
+# --------------------------------
+# Create summary and model functions
+# --------------------------------
+
+## Run model
+run_moose_model <- function(formula, df, adapt_delta){ # arguments same as formula, data, and adapt_delta in brm
+  brm(formula = formula,
+      data = df,
+      family = zero_inflated_negbinomial(),
+      prior = prior_burned,
+      iter = 4000,
+      warmup = 2000,
+      control = list(adapt_delta = adapt_delta),
+      seed = 1234
+  )
+}
+
+### Save diagnostics in new figures and output folders
+# Create output directories if not already done
+# dir.create("figures/Moose_models", recursive = TRUE, showWarnings = FALSE)
+# dir.create("output/model_summaries/Moose_models", recursive = TRUE, showWarnings = FALSE)
+
+## Generate model diagnostic plots
+save_diagnostic_plots <- function(model_list, model_type) { # arguments correspond to the list of models (Snow-Free, Snow) and the name of the model type (e.g. "burned")
+  
+  for (mod_name in names(model_list)) {
+    
+    mod <- model_list[[mod_name]]
+    
+    ## MCMC diagnostics
+    p1 <- mcmc_plot(mod, type = "trace")
+    p2 <- mcmc_plot(mod, type = "hist")
+    p3 <- mcmc_plot(mod, type = "rhat")
+    p4 <- mcmc_plot(mod, type = "neff")
+    
+    mcmc_panel <- (p1 / p2) | (p3 / p4)
+    
+    mcmc_file <- paste0(
+      "figures/Moose_models/",
+      mod_name, "_", model_type,
+      "_mcmc.png"
+    )
+    
+    ggsave(
+      filename = mcmc_file,
+      plot = mcmc_panel,
+      width = 12,
+      height = 10,
+      dpi = 300
+    )
+    
+    message("Saved: ", normalizePath(mcmc_file))
+    
+    ## Posterior predictive checks
+    p5 <- pp_check(mod, type = "dens_overlay") +
+      theme_classic(base_size = 14)
+    
+    p6 <- pp_check(mod, type = "error_scatter_avg") +
+      theme_classic(base_size = 14)
+    
+    pp_panel <- p5 | p6
+    
+    pp_file <- paste0(
+      "figures/Moose_models/",
+      mod_name, "_", model_type, 
+      "_ppcheck.png"
+    )
+    
+    ggsave(
+      filename = pp_file,
+      plot = pp_panel,
+      width = 12,
+      height = 10,
+      dpi = 300
+    )
+    
+    message("Saved: ", normalizePath(pp_file))
+  }
+}
+
+## Save a summary of model diagnostics
+
+save_diagnostic_summary <- function(model_list, model_type){
+
+diag_summary <- map_dfr(
+  
+  names(burned_models),
+  
+  function(mod_name) {
+    
+    mod <- burned_models[[mod_name]]
+    
+    r2 <- bayes_R2(mod) ## calculate variance explained as Bayes R-squared
+    
+    draws <- posterior::summarise_draws(mod)
+    
+    tibble(
+      Model = mod_name,
+      Bayes_R2 = mean(r2[,1]),
+      R2_lower = quantile(r2[,1], 0.025),
+      R2_upper = quantile(r2[,1], 0.975),
+      Max_Rhat = max(draws$rhat, na.rm = TRUE), ## summarize Max Rhat (chain-mixing) from draws
+      Min_ESS = min(draws$ess_bulk, na.rm = TRUE) ## summarize minimum effective sample size
+    )
+    
+  }
+  
+)
+
+diag_summary
+
+## Save diagnostic table
+write.csv(diag_summary, paste0(
+          "output/model_summaries/Moose_models/",
+          model_type, "_", "model_diagnostic_summary.csv"),
+          row.names = FALSE)
+}
+
+## Generate and save a summary of parameter estimates based on posterior draws
+save_posterior_summary <- function(parameters, model_list, model_type){ ## parameters = list of parameters to extract
+
+# list parameters for which to extract posteriors
+base_labels <- parameters
+
+## Create dataframe of combined summary estimates for parameters in base_labels
+effect_df <- purrr::imap_dfr(
+  model_list,
+  ~ as_draws_df(.x) |> # extract posterior draws and pivot into long form
+    select(any_of(base_labels)) |>
+    pivot_longer(
+      everything(),
+      names_to = "Variable",
+      values_to = "Estimate"
+    ) |>
+    group_by(Variable) |>
+    summarise(  ## summarise posterior draws
+      median  = median(Estimate),
+      lower95 = quantile(Estimate, 0.025),
+      upper95 = quantile(Estimate, 0.975),
+      lower50 = quantile(Estimate, 0.25),
+      upper50 = quantile(Estimate, 0.75),
+      .groups = "drop"
+    ) |>
+    mutate(Season = .y)
+)
+
+
+effect_df
+
+write_csv(
+  effect_df, paste0(
+  "output/model_summaries/Moose_models/", 
+  model_type, "_", "model_parameter_estimates.csv")
+)
+
+}
+
+
+## Generate a summary of fixed effect estimates to be used in generating coefficient plots
+# Output is a list containing draws for fixed effects parameters and a summary
+make_coef_summary <- function(model_list, coef, term) { #coef is the fixed effect to be extracted as a character string, term is the coef name (as character string) to be used in the summary
+  
+  ## First extract posterior draws
+  coef_draws <- map_dfr(
+    
+    names(model_list),
+    
+    function(mod_name) {
+      
+      model_list[[mod_name]] |>
+        gather_draws(
+          b_Intercept,
+          !!sym(coef) # sym calls the parameter from the character string provided
+        ) |>
+        mutate(
+          season = mod_name,
+          estimate = .value
+        ) |>
+        filter(.variable == coef) |>
+        select(season, estimate)
+    }
+  )
+  ## Summarize draws
+  coef_summary <- coef_draws |>
+    group_by(season) |>
+    summarise(
+      mean = mean(estimate),
+      
+      l95 = quantile(estimate, 0.025),
+      u95 = quantile(estimate, 0.975),
+      
+      l50 = quantile(estimate, 0.25),
+      u50 = quantile(estimate, 0.75),
+      
+      .groups = "drop"
+    ) |>
+    mutate(term = term)
+  
+  ## Save both draws and summary in a list
+  list(
+    coef_draws = coef_draws,
+    coef_summary = coef_summary
+  )
+  
+}
+
 
 
 # --------------------------------
@@ -114,28 +320,17 @@ prior_summary(bbsf_prior_only) ## prior for correlation matrix is lkj_corr_chole
 
 ### Fit snow-free and snow burned models, then combine in a list (this way they can be re-run separately and summarized together)
   
-Snow_Free <-  brm(bf(Moose ~ burned + (1|study_area/site) + offset(z.active_days), # formula for count process
-                     zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
-                     data = sf_data,
-                     family = zero_inflated_negbinomial(),
-                     prior = prior_burned,
-                     iter = 4000,
-                     warmup = 2000,
-                     control = list(adapt_delta = 0.97),
-                     seed = 1234
-  )
+Snow_Free <- run_moose_model(formula = bf(Moose ~ burned + (1|study_area/site) + offset(z.active_days), # formula for count process
+                                          zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                             df = sf_data,
+                             adapt_delta = 0.97
+                             )
 
-
-Snow <-  brm(bf(Moose ~ burned + (1|study_area/site) + offset(z.active_days), # formula for count process
-                zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
-             data = snow_data,
-             family = zero_inflated_negbinomial(),
-             prior = prior_burned,
-             iter = 4000,
-             warmup = 2000,
-             control = list(adapt_delta = 0.99),
-             seed = 1234
-  ) # 1 divergent transition with delta = 0.98, disappeared with 0.99
+Snow_burned <- run_moose_model(formula = bf(Moose ~ burned + (1|study_area/site) + offset(z.active_days), # formula for count process
+                                     zi ~ (1|study_area/site) + offset(z.active_days)), # formula for zero-inflation process
+                        df = snow_data,
+                        adapt_delta = 0.99
+)# 1 divergent transition with delta = 0.98, disappeared with 0.99
 
 ## Combine in list and name models
 burned_models <- list(Snow_Free, Snow)
@@ -144,203 +339,41 @@ names(burned_models) <- c("Snow_Free", "Snow")
 
 names(burned_models)
 
-### Save diagnostics in new figures and output folders
-# Create output directories if not already done
-# dir.create("figures/Moose_models", recursive = TRUE, showWarnings = FALSE)
-# dir.create("output/model_summaries/Moose_models", recursive = TRUE, showWarnings = FALSE)
-
 
 ### Generate and save model diagnostic and predictive check plots
-for(mod_name in names(burned_models)) {
-  
-  mod <- burned_models[[mod_name]]
-  
-  ## MCMC diagnostics
-  p1 <- mcmc_plot(mod, type = "trace") ## trace plot
-  p2 <- mcmc_plot(mod, type = "hist")  ## posterior distribution of parameters
-  p3 <- mcmc_plot(mod, type = "rhat")  ## Rhat
-  p4 <- mcmc_plot(mod, type = "neff")  ## Effective sample size
-  
-  mcmc_panel <- (p1 / p2) | (p3 / p4)
-  
-  ggsave(
-    filename = paste0(
-      "figures/Moose_models/",
-      mod_name,
-      "_burned_mcmc.png"
-    ),
-    plot = mcmc_panel,
-    width = 12,
-    height = 10,
-    dpi = 300
-  )
-  
-  message("Saved: ", normalizePath(paste0(
-    "figures/Moose_models/",
-    mod_name,
-    "_burned_mcmc.png"
-  )))
-  
-  ## Posterior predictive checks
-  p5 <- pp_check(mod, type = "dens_overlay") + theme_classic(base_size = 14) ## Density overlay of predicted and observed detections
-  p6 <- pp_check(mod, type = "error_scatter_avg") + theme_classic(base_size = 14) ## Residuals plot
-  
-  pp_panel <- p5 | p6
-  
-  ggsave(
-    filename = paste0(
-      "figures/Moose_models/",
-      mod_name,
-      "_burned_ppcheck.png"
-    ),
-    plot = pp_panel,
-    width = 12,
-    height = 10,
-    dpi = 300
-  )
-  
-  message("Saved: ", normalizePath(paste0(
-    "figures/Moose_models/",
-    mod_name,
-    "_burned_ppcheck.png"
-  )))
-  
-}
+save_diagnostic_plots(model_list = burned_models,
+                       model_type = "burned")
 
 
 ### Save a summary of model diagnostics
-diag_summary <- map_dfr(
-  
-  names(burned_models),
-  
-  function(mod_name) {
-    
-    mod <- burned_models[[mod_name]]
-    
-    r2 <- bayes_R2(mod) ## calculate variance explained as Bayes R-squared
-    
-    draws <- posterior::summarise_draws(mod)
-    
-    tibble(
-      Model = mod_name,
-      Bayes_R2 = mean(r2[,1]),
-      R2_lower = quantile(r2[,1], 0.025),
-      R2_upper = quantile(r2[,1], 0.975),
-      Max_Rhat = max(draws$rhat, na.rm = TRUE), ## summarize Max Rhat (chain-mixing) from draws
-      Min_ESS = min(draws$ess_bulk, na.rm = TRUE) ## summarize minimum effective sample size
-    )
-    
-  }
-  
-)
-
-diag_summary
-
-## Save diagnostic table
-write.csv(diag_summary,
-          "output/model_summaries/Moose_models/burned_model_diagnostic_summary.csv",
-          row.names = FALSE)
+save_diagnostic_summary(model_list = burned_models,
+                         model_type = "burned")
 
 ### Save a summary of estimates based on posterior draws
-
-# list parameters for which to extract posteriors
-base_labels <- c(
-  "b_Intercept",
-  "b_zi_Intercept",
-  "b_burned1",
-  "sd_study_area__Intercept",
-  "sd_study_area:site__Intercept",
-  "sd_study_area_zi__Intercept",
-  "sd_study_area:site_zi__Intercept"
-)
-
-## Create dataframe of combined summary estimates for parameters in base_labels
-effect_df <- purrr::imap_dfr(
-  burned_models,
-  ~ as_draws_df(.x) |> # extract posterior draws and pivot into long form
-    select(any_of(base_labels)) |>
-    pivot_longer(
-      everything(),
-      names_to = "Variable",
-      values_to = "Estimate"
-    ) |>
-    group_by(Variable) |>
-    summarise(  ## summarise posterior draws
-      median  = median(Estimate),
-      lower95 = quantile(Estimate, 0.025),
-      upper95 = quantile(Estimate, 0.975),
-      lower50 = quantile(Estimate, 0.25),
-      upper50 = quantile(Estimate, 0.75),
-      .groups = "drop"
-    ) |>
-    mutate(Season = .y)
-)
-
-
-effect_df
-
-write_csv(
-  effect_df,
-  "output/model_summaries/Moose_models/burned_model_parameter_estimates.csv"
-)
+save_posterior_summary(parameters = c("b_Intercept",
+                                      "b_zi_Intercept",
+                                      "b_burned1",
+                                      "sd_study_area__Intercept",
+                                      "sd_study_area:site__Intercept",
+                                      "sd_study_area_zi__Intercept",
+                                      "sd_study_area:site_zi__Intercept"),
+                       model_list = burned_models,
+                       model_type = "burned")
+  
 
 ### Coefficient comparisons using violin plots
+# Generate draws and summary
+burned_coef_draws <- make_coef_summary(burned_models, 
+                                       coef = "b_burned1",
+                                       term = "burned")
+
+burned_coef_draws$coef_summary
+burned_coef_draws$coef_draws
 
 
-## extract posterior draws for intercept and burned parameters
-coef_draws <- map_dfr(
-  
-  names(burned_models),
-  
-  function(mod_name) {
-    
-    burned_models[[mod_name]] |>
-      
-      spread_draws(b_Intercept, b_burned1) |>
-      
-      pivot_longer(
-        cols = starts_with("b_"),
-        names_to = "term",
-        values_to = "estimate"
-      ) |>
-      
-      mutate(
-        season = mod_name,
-        term = recode(
-          term,
-          b_Intercept = "Intercept",
-          b_burned1 = "burned"
-        )
-      )
-    
-  }
-  
-)
-
-head(coef_draws)
-
-## Calculate mean and quantiles
-
-coef_summary <- coef_draws |>
-  filter(term == "burned") |>
-  group_by(season) |>
-  summarise(
-    mean = mean(estimate),
-    
-    l95 = quantile(estimate, 0.025),
-    u95 = quantile(estimate, 0.975),
-    
-    l50 = quantile(estimate, 0.25),
-    u50 = quantile(estimate, 0.75),
-    
-    .groups = "drop"
-  )
-
-coef_summary
-
-### Violin plot comparing seasonal effect of burned areas
-coef_violin <- ggplot(
-  coef_draws |> filter(term == "burned"),
+### Violin plot comparing seasonal effect of burned areas (not yet turned into a function as I may combine into one big plot)
+burned_coef_violin <- ggplot(
+  burned_coef_draws$coef_draws,
   aes(
     x = season,
     y = estimate,
@@ -357,7 +390,7 @@ coef_violin <- ggplot(
   
   ## 95% credible interval
   geom_linerange(
-    data = coef_summary,
+    data = burned_coef_draws$coef_summary,
     inherit.aes = FALSE,
     aes(
       x = season,
@@ -370,7 +403,7 @@ coef_violin <- ggplot(
   
   ## 50% credible interval (thicker)
   geom_linerange(
-    data = coef_summary,
+    data = burned_coef_draws$coef_summary,
     inherit.aes = FALSE,
     aes(
       x = season,
@@ -383,7 +416,7 @@ coef_violin <- ggplot(
   
   ## Mean estimate
   geom_point(
-    data = coef_summary,
+    data = burned_coef_draws$coef_summary,
     aes(y = mean,
         colour = season),
     size = 4
@@ -421,11 +454,11 @@ coef_violin <- ggplot(
     axis.text = element_text(colour = "black")
   )
 
-coef_violin
+burned_coef_violin
 
 ggsave(
   "figures/Moose_models/Burned_Seasonal_posterior_estimates.png",
-  coef_violin,
+  burned_coef_violin,
   width = 8,
   height = 5,
   dpi = 300
@@ -584,8 +617,8 @@ ggsave(
 
 
 ## posterior hypothesis testing - what is the posterior probability that the parameter for burned is > 0?
-sfburned_post_samples <- as.data.frame(burned_models[[1]])
-snowburned_post_samples <- as.data.frame(burned_models[[2]])
+sfburned_post_samples <- as_draws_df(burned_models[[1]])
+snowburned_post_samples <- as_draws_df(burned_models[[2]])
 
 glimpse(sfburned_post_samples) ## b_burned1
 
@@ -668,8 +701,8 @@ for(mod_name in names(prop_models)) {
   )))
   
   ## Posterior predictive checks
-  p5 <- pp_check(mod, type = "dens_overlay") ## Density overlay of predicted and observed detections
-  p6 <- pp_check(mod, type = "error_scatter_avg") ## Residuals plot
+  p5 <- pp_check(mod, type = "dens_overlay") + theme_classic(base_size = 14)## Density overlay of predicted and observed detections
+  p6 <- pp_check(mod, type = "error_scatter_avg") + theme_classic(base_size = 14) ## Residuals plot
   
   pp_panel <- p5 | p6
   
@@ -694,62 +727,6 @@ for(mod_name in names(prop_models)) {
 }
 
 
-
-
-### Save a summary of estimates (NOT back-transformed)
-
-
-for(mod_name in names(prop_models)) {
-  
-  
-  summ <- summary(prop_models[[mod_name]])
-  
-  ## Fixed effects
-  fixed_df <-
-    as.data.frame(summ$fixed) |>
-    rownames_to_column("parameter") |>
-    mutate(component = "fixed")
-  
-  ## Random effects
-  random_df <-
-    map_dfr(
-      names(summ$random),
-      function(grp) {
-        
-        as.data.frame(summ$random[[grp]]) |>
-          rownames_to_column("parameter") |>
-          mutate(
-            component = "random",
-            group = grp
-          )
-        
-      }
-    )
-  
-  ## Distributional parameters (e.g. shape)
-  spec_df <-
-    as.data.frame(summ$spec_pars) |>
-    rownames_to_column("parameter") |>
-    mutate(component = "distributional")
-  
-  ## Combine all estimates
-  coef_table <-
-    bind_rows(
-      fixed_df,
-      random_df,
-      spec_df
-    )
-  
-  write_csv(
-    coef_table,
-    paste0(
-      "output/model_summaries/Moose_models/",
-      mod_name,
-      "_propburned_parameter_estimates.csv"
-    )
-  )
-  
-}
 
 ### Save a summary of model diagnostics
 diag_summary <- map_dfr(
@@ -784,6 +761,200 @@ write.csv(diag_summary,
           "output/model_summaries/Moose_models/propburned_model_diagnostic_summary.csv",
           row.names = FALSE)
 
+
+### Save a summary of estimates based on posterior draws
+
+glimpse(as.data.frame(prop_models[[1]]))
+
+# list parameters for which to extract posteriors
+base_labels <- c(
+  "b_Intercept",
+  "b_zi_Intercept",
+  "b_z.prop_burned",
+  "sd_study_area__Intercept",
+  "sd_study_area:site__Intercept",
+  "sd_study_area_zi__Intercept",
+  "sd_study_area:site_zi__Intercept"
+)
+
+## Create dataframe of combined summary estimates for parameters in base_labels
+effect_df <- purrr::imap_dfr(
+  prop_models,
+  ~ as_draws_df(.x) |> # extract posterior draws and pivot into long form
+    select(any_of(base_labels)) |>
+    pivot_longer(
+      everything(),
+      names_to = "Variable",
+      values_to = "Estimate"
+    ) |>
+    group_by(Variable) |>
+    summarise(  ## summarise posterior draws
+      median  = median(Estimate),
+      lower95 = quantile(Estimate, 0.025),
+      upper95 = quantile(Estimate, 0.975),
+      lower50 = quantile(Estimate, 0.25),
+      upper50 = quantile(Estimate, 0.75),
+      .groups = "drop"
+    ) |>
+    mutate(Season = .y)
+)
+
+
+effect_df
+
+write_csv(
+  effect_df,
+  "output/model_summaries/Moose_models/prop_model_parameter_estimates.csv"
+)
+
+### Coefficient comparisons using violin plots
+
+
+## extract posterior draws for intercept and burned parameters
+prop_coef_draws <- map_dfr(
+  
+  names(prop_models),
+  
+  function(mod_name) {
+    
+    prop_models[[mod_name]] |>
+      
+      spread_draws(b_Intercept, b_z.prop_burned) |>
+      
+      pivot_longer(
+        cols = starts_with("b_"),
+        names_to = "term",
+        values_to = "estimate"
+      ) |>
+      
+      mutate(
+        season = mod_name,
+        term = recode(
+          term,
+          b_Intercept = "Intercept",
+          b_z.prop_burned = "z.prop_burned"
+        )
+      )
+    
+  }
+  
+)
+
+head(prop_coef_draws)
+
+## Calculate mean and quantiles
+
+prop_coef_summary <- prop_coef_draws |>
+  filter(term == "z.prop_burned") |>
+  group_by(season) |>
+  summarise(
+    mean = mean(estimate),
+    
+    l95 = quantile(estimate, 0.025),
+    u95 = quantile(estimate, 0.975),
+    
+    l50 = quantile(estimate, 0.25),
+    u50 = quantile(estimate, 0.75),
+    
+    .groups = "drop"
+  )
+
+prop_coef_summary
+
+### Violin plot comparing seasonal effect of burned areas
+prop_coef_violin <- ggplot(
+  prop_coef_draws |> filter(term == "z.prop_burned"),
+  aes(
+    x = season,
+    y = estimate,
+    fill = season,
+    colour = season
+  )
+) +
+  
+  geom_violin(
+    alpha = 0.5,
+    linewidth = 0.8,
+    width = 0.8
+  ) +
+  
+  ## 95% credible interval
+  geom_linerange(
+    data = prop_coef_summary,
+    inherit.aes = FALSE,
+    aes(
+      x = season,
+      ymin = l95,
+      ymax = u95,
+      colour = season,
+    ),
+    linewidth = 0.8
+  ) +
+  
+  ## 50% credible interval (thicker)
+  geom_linerange(
+    data = prop_coef_summary,
+    inherit.aes = FALSE,
+    aes(
+      x = season,
+      ymin = l50,
+      ymax = u50,
+      colour = season,
+    ),
+    linewidth = 2
+  ) +
+  
+  ## Mean estimate
+  geom_point(
+    data = prop_coef_summary,
+    aes(y = mean,
+        colour = season),
+    size = 4
+  ) +
+  
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed"
+  ) +
+  
+  scale_fill_manual(
+    values = c(
+      "Snow_Free" = "salmon",
+      "Snow" = "steelblue"
+    )
+  ) +
+  
+  scale_colour_manual(
+    values = c(
+      "Snow_Free" = "salmon",
+      "Snow" = "steelblue"
+    )
+  ) +
+  
+  labs(
+    x = NULL,
+    y = "Posterior estimate (log scale)"
+  ) +
+  
+  theme_classic(base_size = 14) +
+  
+  theme(
+    legend.position = "none",
+    axis.title.y = element_text(face = "bold"),
+    axis.text = element_text(colour = "black")
+  )
+
+prop_coef_violin
+
+ggsave(
+  "figures/Moose_models/Burned_Seasonal_posterior_estimates.png",
+  burned_coef_violin,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+
+##########
 
 ### Plot conditional effects, both with and without accounting for variation in random effects
 
