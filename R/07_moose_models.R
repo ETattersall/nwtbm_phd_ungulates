@@ -184,7 +184,7 @@ save_posterior_summary <- function(parameters, model_list, model_type){ ## param
 base_labels <- parameters
 
 ## Create dataframe of combined summary estimates for parameters in base_labels
-effect_df <- purrr::imap_dfr(
+effect_df <- imap_dfr(
   model_list,
   ~ as_draws_df(.x) |> # extract posterior draws and pivot into long form
     select(any_of(base_labels)) |>
@@ -388,6 +388,148 @@ make_coefficient_plot <- function(coef_summary, ...){ # where coef_summary needs
     )
 }
 
+
+#### Interactions plot function ####
+make_interaction_plot <- function(
+    model_list, # list of 2 models named "Snow_Free" and "Snow"
+    data, # df all_data with predictors on original scales
+    effect, # focal predictor (to plot on x-axis) - original name of the predictor prior to scaling!
+    condition_var, # predictor to condition by - original name of the predictor prior to scaling!
+    condition_levels, # condition levels on original scale
+    response_label = "Predicted response", # Label for y-axis
+    effect_label = effect, # Label for x-axis
+    condition_label = condition_var, # Label for legend
+    n_points = 100 # how many new data points to use in prediction data
+) {
+  
+  # Original-scale means and sds
+  effect_mean <- mean(data[[effect]], na.rm = TRUE)
+  effect_sd   <- sd(data[[effect]], na.rm = TRUE)
+  
+  condition_mean <- mean(data[[condition_var]], na.rm = TRUE)
+  condition_sd   <- sd(data[[condition_var]], na.rm = TRUE)
+  
+  active_days_mean <- mean(data$active_days, na.rm = TRUE)
+  active_days_sd   <- sd(data$active_days, na.rm = TRUE)
+  
+  # Sequence for focal predictor
+  effect_vals <- seq(
+    min(data[[effect]], na.rm = TRUE),
+    max(data[[effect]], na.rm = TRUE),
+    length.out = n_points
+  )
+  
+  # Construct names of scaled variables
+  z_effect <- paste0("z.", effect)
+  z_condition <- paste0("z.", condition_var)
+  
+  # Prediction grid
+  pred_grid <- expand.grid(
+    effect_value = effect_vals,
+    condition_value = condition_levels,
+    active_days = mean(data$active_days, na.rm = TRUE)
+  ) |>
+    mutate(
+      !!effect := effect_value,
+      !!condition_var := condition_value,
+      
+      !!z_effect :=
+        (effect_value - effect_mean) / effect_sd,
+      
+      !!z_condition :=
+        (condition_value - condition_mean) / condition_sd,
+      
+      z.active_days =
+        (active_days - active_days_mean) /
+        active_days_sd
+    ) |>
+    select(-effect_value, -condition_value)
+  
+  # Posterior predictions
+  pred_draws <- map2_dfr(
+    model_list,
+    names(model_list),
+    \(mod, season) {
+      
+      epred_draws(
+        mod,
+        newdata = pred_grid,
+        re_formula = NA
+      ) |>
+        mutate(
+          season = season
+        )
+    }
+  )
+  
+  # Summaries
+  pred_summary <- pred_draws |>
+    group_by(
+      season,
+      .data[[effect]],
+      .data[[condition_var]]
+    ) |>
+    summarise(
+      mean = mean(.epred),
+      lower = quantile(.epred, 0.025),
+      upper = quantile(.epred, 0.975),
+      .groups = "drop"
+    )
+  
+  # Plot
+  p <- ggplot(
+    pred_summary,
+    aes(
+      x = .data[[effect]],
+      y = mean,
+      colour = factor(.data[[condition_var]]),
+      fill = factor(.data[[condition_var]])
+    )
+  ) +
+    geom_ribbon(
+      aes(
+        ymin = lower,
+        ymax = upper
+      ),
+      alpha = 0.15,
+      colour = NA
+    ) +
+    geom_line(
+      linewidth = 1
+    ) +
+    facet_wrap(
+      ~season,
+      ncol = 2
+    ) +
+    scale_colour_manual(
+      values = c(
+        "#0072B2",
+        "#009E73",
+        "#D55E00"
+      )
+    ) +
+    scale_fill_manual(
+      values = c(
+        "#0072B2",
+        "#009E73",
+        "#D55E00"
+      )
+    ) +
+    labs(
+      x = effect_label,
+      y = response_label,
+      colour = condition_label,
+      fill = condition_label
+    ) +
+    theme_classic(base_size = 14)
+  
+  list(
+    pred_draws = pred_draws,
+    pred_summary = pred_summary,
+    plot = p
+  )
+}
+
 # --------------------------------
 # Model 1: Burn binary 
 # --------------------------------
@@ -477,8 +619,8 @@ save_posterior_summary(parameters = c("b_Intercept",
                                       "b_burned1",
                                       "sd_study_area__Intercept",
                                       "sd_study_area:site__Intercept",
-                                      "sd_study_area_zi__Intercept",
-                                      "sd_study_area:site_zi__Intercept"),
+                                      "sd_study_area__zi_Intercept",
+                                      "sd_study_area:site__zi_Intercept"),
                        model_list = burned_models,
                        model_type = "burned")
   
@@ -493,11 +635,6 @@ burned_coef$coef_summary
 burned_coef$coef_draws
 
 
-## What is the probability that the burned coefficient is greater than 0?
-coef_over_zero(burned_models, "b_burned1")
-#       season    parameter prob_gt_zero
-#   1 Snow_Free b_burned1         99.5
-#   2 Snow      b_burned1        100
 
 # --------------------------------
 # Model 2: proportion burned
@@ -544,13 +681,13 @@ save_posterior_summary(parameters = c("b_Intercept",
                                       "b_z.prop_burned",
                                       "sd_study_area__Intercept",
                                       "sd_study_area:site__Intercept",
-                                      "sd_study_area_zi__Intercept",
-                                      "sd_study_area:site_zi__Intercept"),
+                                      "sd_study_area__zi_Intercept",
+                                      "sd_study_area:site__zi_Intercept"),
                        model_list = prop_models,
                        model_type = "propburned")
 
 ### Summary of prop model coefficients
-prop_coef <- make_coef_summary(prop_models, coef = "b_z.prop_burned", term = "z.prop_burned")
+prop_coef <- make_coef_summary(prop_models, coef = "b_z.prop_burned", term = "prop_burned")
 
 prop_coef$coef_draws
 
@@ -598,8 +735,8 @@ save_posterior_summary(parameters = c("b_Intercept",
                                       "b_z.prop_burned:z.burn_age",
                                       "sd_study_area__Intercept",
                                       "sd_study_area:site__Intercept",
-                                      "sd_study_area_zi__Intercept",
-                                      "sd_study_area:site_zi__Intercept"),
+                                      "sd_study_area__zi_Intercept",
+                                      "sd_study_area:site__zi_Intercept"),
                        model_list = prop_age_models,
                        model_type = "propburned_burnage")
 
@@ -652,15 +789,15 @@ save_posterior_summary(parameters = c("b_Intercept",
                                       "b_z.prop_burned:z.mean_severity",
                                       "sd_study_area__Intercept",
                                       "sd_study_area:site__Intercept",
-                                      "sd_study_area_zi__Intercept",
-                                      "sd_study_area:site_zi__Intercept"),
+                                      "sd_study_area__zi_Intercept",
+                                      "sd_study_area:site__zi_Intercept"),
                        model_list = prop_sev_models,
                        model_type = "propburned_burnseverity")
 
 ### Summary of prop model coefficients
 prop_sev_coef <- make_coef_summary(prop_sev_models, 
                                    coef = c("b_z.prop_burned","b_z.mean_severity", "b_z.prop_burned:z.mean_severity"), 
-                                   term = c("z.prop_burned", "z.mean_severity", "z.prop_burned:z.mean_severity"))
+                                   term = c("prop_burned", "severity", "prop_burned:severity"))
 
 prop_sev_coef$coef_summary
 
@@ -705,8 +842,8 @@ save_posterior_summary(parameters = c("b_Intercept",
                                       "b_Iz.burn_ageE2",
                                       "sd_study_area__Intercept",
                                       "sd_study_area:site__Intercept",
-                                      "sd_study_area_zi__Intercept",
-                                      "sd_study_area:site_zi__Intercept"),
+                                      "sd_study_area__zi_Intercept",
+                                      "sd_study_area:site__zi_Intercept"),
                        model_list = quad_age_models,
                        model_type = "quad_age")
 
@@ -765,8 +902,8 @@ save_posterior_summary(parameters = c("b_Intercept",
                                       "b_z.burn_age:z.mean_severity",
                                       "sd_study_area__Intercept",
                                       "sd_study_area:site__Intercept",
-                                      "sd_study_area_zi__Intercept",
-                                      "sd_study_area:site_zi__Intercept"),
+                                      "sd_study_area__zi_Intercept",
+                                      "sd_study_area:site__zi_Intercept"),
                        model_list = tri_interact_models,
                        model_type = "3way_interaction")
 
@@ -830,8 +967,8 @@ save_posterior_summary(parameters = c("b_Intercept",
                                       "b_z.mean_severity",
                                       "sd_study_area__Intercept",
                                       "sd_study_area:site__Intercept",
-                                      "sd_study_area_zi__Intercept",
-                                      "sd_study_area:site_zi__Intercept"),
+                                      "sd_study_area__zi_Intercept",
+                                      "sd_study_area:site__zi_Intercept"),
                        model_list = burn_sev_models,
                        model_type = "burn_sev")
 
@@ -879,6 +1016,8 @@ save_diagnostic_summary(quad_age_int_models, "quad_age_int")
 ### Save a summary of estimates based on posterior draws
 as_draws_df(quad_age_int_models[[1]]) # confirm parameter names
 
+glimpse(as_draws_df(quad_age_int_models[[1]]))
+
 save_posterior_summary(parameters = c("b_Intercept",
                                       "b_zi_Intercept",
                                       "b_z.prop_burned",
@@ -888,8 +1027,8 @@ save_posterior_summary(parameters = c("b_Intercept",
                                       "b_z.prop_burned:Iz.burn_ageE2",
                                       "sd_study_area__Intercept",
                                       "sd_study_area:site__Intercept",
-                                      "sd_study_area_zi__Intercept",
-                                      "sd_study_area:site_zi__Intercept"),
+                                      "sd_study_area__zi_Intercept",
+                                      "sd_study_area:site__zi_Intercept"),
                        model_list = quad_age_int_models,
                        model_type = "quad_age_int")
 
@@ -900,11 +1039,11 @@ quad_age_int_coef <- make_coef_summary(quad_age_int_models,
                                             "b_Iz.burn_ageE2",
                                             "b_z.prop_burned:z.burn_age",
                                             "b_z.prop_burned:Iz.burn_ageE2"), 
-                                   term = c("z.prop_burned",
-                                            "z.burn_age",
-                                            "Iz.burn_ageE2",
-                                            "z.prop_burned:z.burn_age",
-                                            "z.prop_burned:Iz.burn_ageE2"))
+                                   term = c("prop_burned",
+                                            "burn_age",
+                                            "burn_ageE2",
+                                            "prop_burned:burn_age",
+                                            "prop_burned:burn_ageE2"))
 
 quad_age_int_coef$coef_summary
 
@@ -1006,8 +1145,8 @@ ggsave(
 table(coef_summary$model)
 
 int_models_summ <- coef_summary |> filter(model == "Burned (proportion)" |
-                                          model == "Proportion*QuadAge" |
-                                          model == "Proportion*Severity")
+                                            model == "Proportion*Severity"| 
+                                            model == "Proportion*QuadAge")
 
 int_models_plot <- make_coefficient_plot(int_models_summ)
 win.graph()
@@ -1033,529 +1172,50 @@ save_hyp_test(prop_coef, "propburned")
 # Examining interactions
 #---------------------------
 
+#### Model 4: Prop_burned * burn severity ####
 
+prop_sev_ce1 <- make_interaction_plot(model_list = prop_sev_models,
+                                        data = all_data,
+                                        effect = "mean_severity",
+                                        condition_var = "prop_burned",
+                                        condition_levels = c(0, 0.5, 1),
+                                        effect_label = "Mean fire severity",
+                                        response_label = "Predicted moose detections",
+                                        condition_label = "Proportion burned"
+                                      )
+prop_sev_ce1
 
-##### Coefficient comparisons using violin plots ####
-### Violin plot comparing seasonal effect of burned areas
-burned_coef_violin <- ggplot(
-  burned_coef$coef_draws,
-  aes(
-    x = season,
-    y = estimate,
-    fill = season,
-    colour = season
-  )
-) +
-  
-  geom_violin(
-    alpha = 0.5,
-    linewidth = 0.8,
-    width = 0.8
-  ) +
-  
-  ## 95% credible interval
-  geom_linerange(
-    data = burned_coef_draws$coef_summary,
-    inherit.aes = FALSE,
-    aes(
-      x = season,
-      ymin = l95,
-      ymax = u95,
-      colour = season,
-    ),
-    linewidth = 0.8
-  ) +
-  
-  ## 50% credible interval (thicker)
-  geom_linerange(
-    data = burned_coef$coef_summary,
-    inherit.aes = FALSE,
-    aes(
-      x = season,
-      ymin = l50,
-      ymax = u50,
-      colour = season,
-    ),
-    linewidth = 2
-  ) +
-  
-  ## Mean estimate
-  geom_point(
-    data = burned_coef_draws$coef_summary,
-    aes(y = mean,
-        colour = season),
-    size = 4
-  ) +
-  
-  geom_hline(
-    yintercept = 0,
-    linetype = "dashed"
-  ) +
-  
-  scale_fill_manual(
-    values = c(
-      "Snow_Free" = "salmon",
-      "Snow" = "steelblue"
-    )
-  ) +
-  
-  scale_colour_manual(
-    values = c(
-      "Snow_Free" = "salmon",
-      "Snow" = "steelblue"
-    )
-  ) +
-  
-  labs(
-    x = NULL,
-    y = "Posterior estimate (log scale)"
-  ) +
-  
-  theme_classic(base_size = 14) +
-  
-  theme(
-    legend.position = "none",
-    axis.title.y = element_text(face = "bold"),
-    axis.text = element_text(colour = "black")
-  )
-
-burned_coef_violin
-
+## Save severity interaction plot
 ggsave(
-  "figures/Moose_models/Burned_Seasonal_posterior_estimates.png",
-  burned_coef_violin,
-  width = 8,
-  height = 5,
+  "figures/Moose_models/propburned_severity_interaction_plots.png",
+  prop_sev_ce1$plot,
+  width = 12,
+  height = 8,
   dpi = 300
 )
 
+### Model 8: quadratic age model with prop_burned interaction
+# plot the z.prop_burned * Iz.burn_ageE2 interaction
 
-#### Plot conditional effects, both with and without accounting for variation in random effects ####
-
-# First, plot predicted effect of burn without group variation
-## Combine conditional effects dataframes
-ce_all <- map_dfr(
-  
-  names(burned_models),
-  
-  function(mod_name) {
-    
-    conditional_effects(
-      burned_models[[mod_name]]
-    )$burned |>
-      
-      mutate(
-        Season = mod_name
-      )
-    
-  }
-  
+prop_quad_age_ce1 <- make_interaction_plot(
+  model_list = quad_age_int_models,
+  data = all_data,
+  effect = "burn_age",
+  condition_var = "prop_burned",
+  condition_levels = c(0, 0.5, 1),
+  effect_label = "Burn age",
+  response_label = "Predicted moose detections",
+  condition_label = "Proportion burned"
 )
 
-head(ce_all)
-
-## Then plot conditional effects together
-ce_compare <- ggplot(
-  ce_all,
-  aes(
-    x = factor(
-      burned,
-      levels = c(0, 1),
-      labels = c("Unburned", "Burned")
-    ),
-    y = estimate__,
-    colour = Season
-  )
-) +
-  geom_pointrange(
-    aes(
-      ymin = lower__,
-      ymax = upper__
-    ),
-    position = position_dodge(width = 0.4),
-    linewidth = 0.8
-  ) +
-  
-  scale_colour_manual(
-    values = c(
-      "Snow_Free" = "salmon",
-      "Snow" = "steelblue") 
-  ) +
-  labs(
-    x = NULL,
-    y = "Predicted moose detections",
-    colour = "Season",
-    title = "Without Group Variation"
-  ) +
-  
-  theme_classic(base_size = 14) +
-  
-  theme(
-    axis.title.y = element_text(face = "bold"),
-    axis.text = element_text(colour = "black"),
-    title = element_text(size = 18)
-  )
-
 win.graph()
-ce_compare ## Shows that predicted moose detections are higher in burned areas in both seasons, and higher in snow-free than snow (expected)
+prop_quad_age_ce1$plot
 
-
-
-### Including group variation
-ce_all_groupvar <- map_dfr(
-  
-  names(burned_models),
-  
-  function(mod_name) {
-    
-    conditional_effects(
-      burned_models[[mod_name]],
-      re_formula = NULL, # includes variation attributable to variation between study areas and sites
-    )$burned |>
-      
-      mutate(
-        Season = mod_name
-      )
-    
-  }
-  
-)
-
-head(ce_all_groupvar)
-
-## Then plot conditional effects together
-ce_groupvar_compare <- ggplot(
-  ce_all_groupvar,
-  aes(
-    x = factor(
-      burned,
-      levels = c(0, 1),
-      labels = c("Unburned", "Burned")
-    ),
-    y = estimate__,
-    colour = Season
-  )
-) +
-  geom_pointrange(
-    aes(
-      ymin = lower__,
-      ymax = upper__
-    ),
-    position = position_dodge(width = 0.4),
-    linewidth = 0.8
-  ) +
-  scale_colour_manual(
-    values = c(
-      "Snow_Free" = "salmon",
-      "Snow" = "steelblue") 
-  ) +
-  labs(
-    x = NULL,
-    y = "Predicted moose detections",
-    colour = "Season",
-    title = "With Group Variation"
-  ) +
-  
-  theme_classic(base_size = 14) +
-  
-  theme(
-    axis.title.y = element_text(face = "bold"),
-    axis.text = element_text(colour = "black"),
-    title = element_text(size = 18)
-  )
-
-win.graph()
-ce_groupvar_compare
-
-ce_plots <- ce_compare + ce_groupvar_compare
-
-ce_plots
-
+## Save age interaction plot
 ggsave(
-  "figures/Moose_models/Burned_Seasonal_conditional_effects.png",
-  ce_plots,
-  width = 8,
-  height = 5,
+  "figures/Moose_models/propburned_quad_age_interaction_plots.png",
+  prop_quad_age_ce1$plot,
+  width = 12,
+  height = 8,
   dpi = 300
 )
-
-#### Violin plot comparing seasonal effect of prop_burned ####
-prop_coef_violin <- ggplot(
-  prop_coef$coef_draws,
-  aes(
-    x = season,
-    y = estimate,
-    fill = season,
-    colour = season
-  )
-) +
-  
-  geom_violin(
-    alpha = 0.5,
-    linewidth = 0.8,
-    width = 0.8
-  ) +
-  
-  ## 95% credible interval
-  geom_linerange(
-    data = prop_coef$coef_summary,
-    inherit.aes = FALSE,
-    aes(
-      x = season,
-      ymin = l95,
-      ymax = u95,
-      colour = season,
-    ),
-    linewidth = 0.8
-  ) +
-  
-  ## 50% credible interval (thicker)
-  geom_linerange(
-    data = prop_coef$coef_summary,
-    inherit.aes = FALSE,
-    aes(
-      x = season,
-      ymin = l50,
-      ymax = u50,
-      colour = season,
-    ),
-    linewidth = 2
-  ) +
-  
-  ## Mean estimate
-  geom_point(
-    data = prop_coef$coef_summary,
-    aes(y = mean,
-        colour = season),
-    size = 4
-  ) +
-  
-  geom_hline(
-    yintercept = 0,
-    linetype = "dashed"
-  ) +
-  
-  scale_fill_manual(
-    values = c(
-      "Snow_Free" = "salmon",
-      "Snow" = "steelblue"
-    )
-  ) +
-  
-  scale_colour_manual(
-    values = c(
-      "Snow_Free" = "salmon",
-      "Snow" = "steelblue"
-    )
-  ) +
-  
-  labs(
-    x = NULL,
-    y = "Posterior estimate (log scale)"
-  ) +
-  
-  theme_classic(base_size = 14) +
-  
-  theme(
-    legend.position = "none",
-    axis.title.y = element_text(face = "bold"),
-    axis.text = element_text(colour = "black")
-  )
-
-prop_coef_violin
-
-ggsave(
-  "figures/Moose_models/Propburned_Seasonal_posterior_estimates.png",
-  prop_coef_violin,
-  width = 8,
-  height = 5,
-  dpi = 300
-)
-
-
-## What is the posterior probability that the the burned parameter is > 0 in both models??
-coef_over_zero(prop_models, "b_z.prop_burned")
-
-##  season    parameter       prob_gt_zero
-##  <chr>     <chr>                  <dbl>
-##1 Snow_Free b_z.prop_burned         99.9
-##2 Snow      b_z.prop_burned         99.7
-
-###############
-
-### Plot conditional effects with group variation
-
-prop_models[[1]]$data
-
-# First, plot predicted effect of prop burn without group variation
-## Combine conditional effects dataframes
-ce_all <- map_dfr(
-  
-  names(prop_models),
-  
-  function(mod_name) {
-    
-    conditional_effects(
-      prop_models[[mod_name]]
-    )$z.prop_burned |>
-      
-      mutate(
-        Season = mod_name
-      )
-    
-  }
-  
-)
-
-head(ce_all)
-
-## Then plot conditional effects together
-ce_compare <- ggplot(
-  ce_all,
-  aes(
-    x = z.prop_burned,
-    y = estimate__,
-    colour = Season,
-    fill = Season
-  )
-) +
-  ## add credible intervals
-  geom_ribbon(
-    aes(
-      ymin = lower__,
-      ymax = upper__
-    ),
-    alpha = 0.2,
-    colour = NA
-  ) + 
-  ## add regression line
-  geom_line(
-    linewidth = 1
-  ) +
-  
-  scale_colour_manual(
-    values = c(
-      "Snow_Free" = "salmon",
-      "Snow" = "steelblue") 
-  ) +
-  scale_fill_manual(
-    values = c(
-      "Snow_Free" = "salmon",
-      "Snow" = "steelblue"
-    )
-  ) +
-  
-  labs(
-    x = "Scaled proportion burned",
-    y = "Predicted moose detections",
-    colour = "Season",
-    fill = "Season",
-    title = "Without Group Variation"
-  ) +
-  
-  theme_classic(base_size = 14) +
-  
-  theme(
-    axis.title.y = element_text(face = "bold"),
-    axis.text = element_text(colour = "black"),
-    title = element_text(size = 18)
-  )
-
-win.graph()
-ce_compare ## Shows that predicted moose detections are higher in burned areas in both seasons, and higher in snow-free than snow (expected)
-
-
-
-### Including group variation
-ce_all_groupvar <- map_dfr(
-  
-  names(prop_models),
-  
-  function(mod_name) {
-    
-    conditional_effects(
-      prop_models[[mod_name]],
-      re_formula = NULL, # includes variation attributable to variation between study areas and sites
-    )$z.prop_burned |>
-      
-      mutate(
-        Season = mod_name
-      )
-    
-  }
-  
-)
-
-head(ce_all_groupvar)
-
-## Then plot conditional effects together
-ce_groupvar_compare <- ggplot(
-  ce_all_groupvar,
-  aes(
-    x = z.prop_burned,
-    y = estimate__,
-    colour = Season,
-    fill = Season
-  )
-) +
-  ## add credible intervals
-  geom_ribbon(
-    aes(
-      ymin = lower__,
-      ymax = upper__
-    ),
-    alpha = 0.2,
-    colour = NA
-  ) + 
-  ## add regression line
-  geom_line(
-    linewidth = 1
-  ) +
-  
-  scale_colour_manual(
-    values = c(
-      "Snow_Free" = "salmon",
-      "Snow" = "steelblue") 
-  ) +
-  scale_fill_manual(
-    values = c(
-      "Snow_Free" = "salmon",
-      "Snow" = "steelblue"
-    )
-  ) +
-  
-  labs(
-    x = "Scaled proportion burned",
-    y = "Predicted moose detections",
-    colour = "Season",
-    fill = "Season",
-    title = "With Group Variation"
-  ) +
-  
-  theme_classic(base_size = 14) +
-  
-  theme(
-    axis.title.y = element_text(face = "bold"),
-    axis.text = element_text(colour = "black"),
-    title = element_text(size = 18)
-  )
-
-win.graph()
-ce_groupvar_compare
-
-ce_plots <- ce_compare + ce_groupvar_compare
-
-ce_plots
-
-ggsave(
-  "figures/Moose_models/Scaled_propburned_Seasonal_conditional_effects.png",
-  ce_plots,
-  width = 8,
-  height = 5,
-  dpi = 300
-)
-
-### Plots are displaying predictions on scaled proportion x-axis. Need to back-transform the estimated mean and SD first, but I might need to calculate them from posterior draws instead of the model summary??
-
-
-
