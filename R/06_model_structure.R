@@ -119,6 +119,8 @@ pp_check(m0_znb, type = "dens_overlay") ## Zero-inflated model still overpredict
 ## Compare residuals with observed outcomes
 pp_check(m0_nb, type = "error_scatter_avg")
 pp_check(m0_znb, type = "error_scatter_avg")
+
+bayes_R2(m0_znb)
 ## Linear relationship, though all residuals are above 0 for both. In both cases, the model is consistently under-estimating observed detection values
 
 prior_summary(m0_pois)
@@ -462,7 +464,9 @@ loo_compare(loo_m1_z0, loo_m1_z_sa, loo_m1_sa_z_sa, loo_m2, loo_m3, loo_m4, loo_
 # m1_z0      -29.8       8.8  
 # m1_z_sa    -29.8       8.8
 
+
 ## m4 (nested random intercept in both models) has highest expected log-predictive density, slightly more predictive power than random slope models
+## However, since I don't really have mechanistic hypothesis for a random slope for each study area, I shouldn't include this
 ## Continue modelling using this random effects structure with a weakly informative prior
 
 ## Is coding random intercepts as (1|study_area/site) equivalent to (1|study_area) + (1|site)?
@@ -483,9 +487,94 @@ summary(m4b)
 summary(m4a)
 
 ## generally seem comparable in both run time and estimates
+
+### Testing adding a habitat variable to the ZI model
+glimpse(sf_data)
  
+## For moose, add mixed to ZI model
+
+m4c <- brm(bf(Moose ~ burned + (1|study_area) + (1|site) + offset(z.active_days), # formula for count process
+              zi ~ z.mixed + (1|study_area) + (1|site) + offset(z.active_days)), # formula for zero-inflation process
+           data = sf_data,
+           family = zero_inflated_negbinomial(),
+           seed = 1234,
+           iter = 4000,
+           warmup = 2000,
+           control = list(adapt_delta = 0.97),
+           prior = m5_priors,
+           save_pars = save_pars(all = TRUE) #save all parameters
+)
  
- #### Testing different prior on shape distribution ###
+summary(m4c) #z.mixed seems to have strong effect on presence
+
+mcmc_plot(m4c, type = "trace") ## good mixing
+
+## loo comparison of model predictive accuracy
+loo_m4c <- loo(m4c, moment_match = TRUE) ## Errors in calculating valid predictions
+
+pp_check(m4c, type = "error_scatter_avg")
+pp_check(m4a, type = "error_scatter_avg")
+
+bayes_R2(m4a) #0.317
+bayes_R2(m4c) #0.308 
+
+## Comparing variance explained to simpler RI structure
+bayes_R2(m1_z_sa) # No RE, ZI RI study_area, no offset - 0.016
+bayes_R2(m2) # RI of SA in both parts - 0.22
+bayes_R2(m3) # RI of SA in count model, site/SA in ZI - 0.28
+bayes_R2(m4) # RI of site/SA in both parts - 0.32
+bayes_R2(m5)
+
+## Plot coefficients of m4a and m4c together
+m4_coefs <- bind_rows(
+  posterior_summary(m4a, variable =  "b_burned1") |>
+  as.data.frame() |>
+  mutate(model = "ZI NULL"),
+
+posterior_summary(m4c, variable =  "b_burned1") |>
+  as.data.frame() |>
+  mutate(model = "ZI z.mixedforest"),
+) |>
+  rename(
+    estimate = Estimate,
+    lower = Q2.5,
+    upper = Q97.5
+  )
+
+m4_coefs_plot <- ggplot(m4_coefs,
+                   aes(x = estimate,
+                       y = factor(model, levels = rev(model)))) +
+  geom_point(size = 3) +
+  geom_errorbar(aes(xmin = lower, xmax = upper),
+                width = 0.15,
+                linewidth = 0.8) +
+  geom_vline(xintercept = 0,
+             linetype = "dashed",
+             colour = "red") +
+  labs(
+    x = "Burn effect estimate (posterior mean)",
+    y = NULL,
+    title = "Burn estimates with and without ZI habitat variable"
+  ) +
+  theme_bw() +
+  theme(
+    panel.grid.minor = element_blank()
+  ) +
+  theme(axis.text = element_text(size = 14)) +
+  theme(axis.title = element_text(size = 16)) +
+  theme(title = element_text(size = 20))
+
+win.graph()
+m4_coefs_plot
+## Save 
+ggsave("figures/data_exploration/burn_est_compare_zi_habitat.png", m4_coefs_plot, width = 18, height = 12, dpi = 300)
+
+## Including a habitat variable in the ZI model seems to have a strong effect on moose presence, and slightly reduces the estimate of the burned variable
+## However, it doesn't affect the model fit, as hoped  (basically same variance explained)
+
+
+
+#### Testing different prior on shape distribution ####
 #### Consider adjusting the prior for the shape parameter, which might adjust the expected spread of the negative binomial? 
 ## I think it should more closely approximate poisson (fewer zeroes, mean slightly more right-skewed), so increase the mean of the shape parameter?
 

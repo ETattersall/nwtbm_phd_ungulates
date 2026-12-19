@@ -5,6 +5,9 @@
 ## Data: NWTBM camera data
 #########################################
 
+#--------------------------------
+# Prepare environment and data
+#--------------------------------
 
 ## Load packages
 list.of.packages <- c("tidyverse", "ggplot2", "lattice", "magrittr", "posterior", "bayesplot", "rstan", "brms", "patchwork", "tidybayes", "readr")
@@ -389,14 +392,14 @@ make_coefficient_plot <- function(coef_summary, ...){ # where coef_summary needs
 }
 
 
-#### Interactions plot function ####
+## Interactions plot function ##
 make_interaction_plot <- function(
     model_list, # list of 2 models named "Snow_Free" and "Snow"
     data, # df all_data with predictors on original scales
     effect, # focal predictor (to plot on x-axis) - original name of the predictor prior to scaling!
-    condition_var, # predictor to condition by - original name of the predictor prior to scaling!
-    condition_levels, # condition levels on original scale
-    response_label = "Predicted response", # Label for y-axis
+    condition_var = NULL, # predictor to condition by - original name of the predictor prior to scaling!
+    condition_levels = NULL, # condition levels on original scale
+    response_label = NULL, # Label for y-axis
     effect_label = effect, # Label for x-axis
     condition_label = condition_var, # Label for legend
     n_points = 100 # how many new data points to use in prediction data
@@ -1054,6 +1057,8 @@ quad_age_int_coef$coef_summary
 # Combined coefficient plot
 # ------------------------------------
 
+
+glimpse(all_data)
 ## Combine all coefficient draws and summaries 
 coef_draws <- bind_rows(
   burned_coef$coef_draws       |> mutate(model = "Burned (binary)"),
@@ -1219,3 +1224,169 @@ ggsave(
   height = 8,
   dpi = 300
 )
+
+
+
+#------------------------
+# Test Occurrence model
+#------------------------
+
+## Testing a moose prop_burned model where moose occurrence is modelled instead of count
+
+# Create a moose_occ variable in all_data
+
+glimpse(all_data)
+
+all_data <- all_data |> 
+  mutate(moose_occ = ifelse(Moose == 0, 0, 1))
+table(all_data$moose_occ)
+
+## split into seasons
+## Divide into seasonal datasets
+snow_occ <- all_data |> filter(season == "snow")
+sf_occ <- all_data |> filter(season == "snow-free")
+
+
+## test bernoulli model
+Snow_Free <- brm(formula = moose_occ ~ z.prop_burned + (1|study_area/site) + offset(z.active_days), # formula for count process
+                 data = sf_occ,
+                 family = bernoulli(),
+                 prior = prior_burned, # only prior set is for the slope, all else are default
+                 iter = 4000,
+                 warmup = 2000,
+                 control = list(adapt_delta = 0.97),
+                 seed = 1234
+)
+
+Snow <- brm(formula = moose_occ ~ z.prop_burned + (1|study_area/site) + offset(z.active_days), # formula for count process
+            data = snow_occ,
+            family = bernoulli(),
+            prior = prior_burned, # only prior set is for the slope, all else are default
+            iter = 4000,
+            warmup = 2000,
+            control = list(adapt_delta = 0.97),
+            seed = 1234
+)
+
+## both ran quickly with no warnings
+
+occ_prop_models <- list(Snow_Free, Snow)
+
+names(occ_prop_models) <- c("Snow_Free", "Snow")
+
+summary(Snow_Free)
+
+## Posterior check of binned errors (pg. 122 of brms book)
+pp_check(occ_prop_models[[1]], type = "error_binned", ndraws = 10) 
+pp_check(occ_prop_models[[2]], type = "error_binned", ndraws = 10) 
+# absolute residuals often exceed 10% (0.1), but predicted errors usually fall within the shaded area, so model seems calibrated okay
+
+bayes_R2(occ_prop_models[[1]])
+
+## Summarize coefficients
+occ_prop_coef <- make_coef_summary(occ_prop_models, coef = "b_z.prop_burned", term = "prop_burned")
+
+occ_prop_coef <- occ_prop_coef$coef_summary |> mutate(model = "Occurrence Burned (prop)")
+
+## Make coefficient plot
+occ_prop_plot <- make_coefficient_plot(occ_prop_coef)
+
+win.graph()
+
+occ_prop_plot
+## Save
+ggsave(
+  "figures/Moose_models/Occurrence_propburned_posterior_estimates.png",
+  occ_prop_plot,
+  width = 8,
+  height = 12,
+  dpi = 300
+)
+
+
+## Conditional plot (with scaled predictor)
+
+ce_all <- map_dfr(
+  
+  names(occ_prop_models),
+  
+  function(mod_name) {
+    
+    conditional_effects(
+      occ_prop_models[[mod_name]]
+    )$z.prop_burned |>
+      
+      mutate(
+        Season = mod_name
+      )
+    
+  }
+  
+)
+
+head(ce_all)
+
+## Then plot conditional effects together
+ce_compare <- ggplot(
+  ce_all,
+  aes(
+    x = z.prop_burned,
+    y = estimate__,
+    colour = Season,
+    fill = Season
+  )
+) +
+  ## add credible intervals
+  geom_ribbon(
+    aes(
+      ymin = lower__,
+      ymax = upper__
+    ),
+    alpha = 0.2,
+    colour = NA
+  ) + 
+  ## add regression line
+  geom_line(
+    linewidth = 1
+  ) +
+  
+  scale_colour_manual(
+    values = c(
+      "Snow_Free" = "salmon",
+      "Snow" = "steelblue") 
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Snow_Free" = "salmon",
+      "Snow" = "steelblue"
+    )
+  ) +
+  
+  labs(
+    x = "Scaled proportion burned",
+    y = "Moose Occurrence",
+    colour = "Season",
+    fill = "Season",
+    title = "Without Group Variation"
+  ) +
+  
+  theme_classic(base_size = 14) +
+  
+  theme(
+    axis.title.y = element_text(face = "bold"),
+    axis.text = element_text(colour = "black"),
+    title = element_text(size = 18)
+  )
+
+win.graph()
+ce_compare
+
+## save
+ggsave(
+  "figures/Moose_models/Occurrence_scaledpropburned_conditionaleffects.png",
+  ce_compare,
+  width = 8,
+  height = 12,
+  dpi = 300
+)
+  
