@@ -1000,6 +1000,12 @@ ggsave(
   dpi = 300
 )
 
+## Hypothesis testing - what's the probability of the posterior being above/below zero?
+save_hyp_test(burned_coef, "burned")
+save_hyp_test(prop_coef, "prop_burned")
+save_hyp_test(prop_quadage_coef, "propburned_quadage")
+save_hyp_test(prop_sev_coef, "prop_burned_severity")
+
 #---------------------------
 # Examining interactions
 #---------------------------
